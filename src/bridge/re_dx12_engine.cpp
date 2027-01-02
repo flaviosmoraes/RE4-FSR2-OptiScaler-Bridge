@@ -80,6 +80,7 @@ std::array<FrameMeta, kRingSize> g_metaRing {};
 std::atomic<uint32_t> g_nextToken { 1 };
 std::atomic<bool> g_hooksActive { false };
 std::atomic<bool> g_optiScalerFailed { false };
+std::atomic<bool> g_optiScalerEverSucceeded { false };
 std::atomic<bool> g_upscalerActive { false };
 const GameProfile* g_activeProfile = nullptr;
 
@@ -98,6 +99,7 @@ using ExecuteDlssPassFn = void(__fastcall*)(uintptr_t renderOutput, uintptr_t re
 using BindComputePipelineFn = uint8_t(__fastcall*)(uintptr_t device, uintptr_t stateCache, void* cmdList,
                                                    uintptr_t shaderObj);
 using GetFsrScreenRatioFn = float(__fastcall*)(uint32_t quality);
+using EnsureDirectCmdListFn = void(__fastcall*)(uintptr_t* statePtr);
 
 UpscalePassFn g_originalUpscalePass = nullptr;
 QueueDlssCmdFn g_queueDlssCmd = nullptr;
@@ -108,6 +110,7 @@ SetDlssModeFn g_originalSetDlssMode = nullptr;
 ExecuteDlssPassFn g_originalExecuteDlssPass = nullptr;
 BindComputePipelineFn g_originalBindComputePipeline = nullptr;
 GetFsrScreenRatioFn g_originalGetFsrScreenRatio = nullptr;
+EnsureDirectCmdListFn g_originalEnsureDirectCmdList = nullptr;
 
 float __fastcall Hook_GetFsrScreenRatio(uint32_t quality)
 {
@@ -115,6 +118,23 @@ float __fastcall Hook_GetFsrScreenRatio(uint32_t quality)
     if (quality >= 1 && quality <= 4)
         return bridge::fsr2::GetCachedQualityScale(quality);
     return 1.0f;
+}
+
+void __fastcall Hook_EnsureDirectCmdList(uintptr_t* statePtr)
+{
+    // Capcom's dormant case 0x1d (DLSS) barrier pre-pass calls EnsureDirectCmdList twice
+    // on the same command. When an async compute / Ray Tracing pass splits the command list
+    // right before upscaling, the 1st call allocates a new closed command list and sets bit 31
+    // (0x80000000 = needs Reset()) in state+0x1f24, but the 2nd call overwrites state+0x1f24
+    // with (idx | 0x10000000), wiping out bit 31. That leaves the command list closed (NGX
+    // fails with NVAPI_ERROR -1) and its open-flag unset (causing a NULL command-list crash
+    // during end-of-frame barrier flush). Preserve bit 31 across re-entrant calls on the
+    // same command.
+    const uint32_t prevFlags =
+        (statePtr != nullptr && *statePtr != 0) ? *reinterpret_cast<const uint32_t*>(*statePtr + 0x1f24) : 0u;
+    g_originalEnsureDirectCmdList(statePtr);
+    if ((prevFlags & 0x80000000u) != 0 && statePtr != nullptr && *statePtr != 0)
+        *reinterpret_cast<uint32_t*>(*statePtr + 0x1f24) |= 0x80000000u;
 }
 
 thread_local bool g_dirtyComputeState = false;
@@ -178,12 +198,33 @@ void HandleEvaluateUpscaler(const DlssEvalParams* params)
     if (FAILED(params->color->GetDevice(IID_PPV_ARGS(&device))) || !device)
         return;
 
+    bridge::mip_bias::HookDevice(device.Get());
+
     const FrameMeta& meta = g_metaRing[params->token & (kRingSize - 1)];
 
     const D3D12_RESOURCE_DESC colorDesc = params->color->GetDesc();
     const D3D12_RESOURCE_DESC outputDesc = params->output->GetDesc();
     const D3D12_RESOURCE_DESC depthDesc = params->depth->GetDesc();
     const D3D12_RESOURCE_DESC velDesc = params->velocity->GetDesc();
+
+    const UINT rw = (meta.renderWidth > 0) ? meta.renderWidth : params->renderWidth;
+    const UINT rh = (meta.renderHeight > 0) ? meta.renderHeight : params->renderHeight;
+    const UINT dw = (meta.displayWidth > 0) ? meta.displayWidth : static_cast<UINT>(outputDesc.Width);
+    const UINT dh = (meta.displayHeight > 0) ? meta.displayHeight : outputDesc.Height;
+
+    // Guard against mid-transition resource mismatches (e.g. changing RT/graphics presets live).
+    if (rw == 0 || rh == 0 || dw == 0 || dh == 0 || rw > colorDesc.Width || rh > colorDesc.Height ||
+        rw > depthDesc.Width || rh > depthDesc.Height || rw > velDesc.Width || rh > velDesc.Height ||
+        dw > outputDesc.Width || dh > outputDesc.Height)
+    {
+        BRIDGE_LOG_WARN("%s skipping transition frame: render=%ux%u display=%ux%u "
+                        "Color=%llux%u Depth=%llux%u Vel=%llux%u Output=%llux%u",
+                        GameTag(), rw, rh, dw, dh, static_cast<unsigned long long>(colorDesc.Width), colorDesc.Height,
+                        static_cast<unsigned long long>(depthDesc.Width), depthDesc.Height,
+                        static_cast<unsigned long long>(velDesc.Width), velDesc.Height,
+                        static_cast<unsigned long long>(outputDesc.Width), outputDesc.Height);
+        return;
+    }
 
     ID3D12Resource* mvRes = bridge::mv::ConvertVelocityToR16G16Float(
         device.Get(), params->cmdList, params->velocity, meta.deltaJitterNdcX, meta.deltaJitterNdcY);
@@ -210,9 +251,8 @@ void HandleEvaluateUpscaler(const DlssEvalParams* params)
     {
         BRIDGE_LOG_INFO("%s frame %u: render=%ux%u display=%ux%u jitter=(%.4f,%.4f) dJitterNdc=(%.6f,%.6f) "
                         "tanHalfFov=%.4f near=%.4f far=%.1f",
-                        GameTag(), frameLogIdx, meta.renderWidth, meta.renderHeight, meta.displayWidth,
-                        meta.displayHeight, meta.jitterX, meta.jitterY, meta.deltaJitterNdcX, meta.deltaJitterNdcY,
-                        meta.tanHalfFov, meta.cameraNear, meta.cameraFar);
+                        GameTag(), frameLogIdx, rw, rh, dw, dh, meta.jitterX, meta.jitterY, meta.deltaJitterNdcX,
+                        meta.deltaJitterNdcY, meta.tanHalfFov, meta.cameraNear, meta.cameraFar);
     }
 
     bridge::NativeFrameSnapshot snap {};
@@ -220,10 +260,10 @@ void HandleEvaluateUpscaler(const DlssEvalParams* params)
     snap.output = params->output;
     snap.depth = params->depth;
     snap.motion = mvRes;
-    snap.renderWidth = (meta.renderWidth > 0) ? meta.renderWidth : params->renderWidth;
-    snap.renderHeight = (meta.renderHeight > 0) ? meta.renderHeight : params->renderHeight;
-    snap.displayWidth = (meta.displayWidth > 0) ? meta.displayWidth : static_cast<UINT>(outputDesc.Width);
-    snap.displayHeight = (meta.displayHeight > 0) ? meta.displayHeight : outputDesc.Height;
+    snap.renderWidth = rw;
+    snap.renderHeight = rh;
+    snap.displayWidth = dw;
+    snap.displayHeight = dh;
     snap.jitterX = meta.jitterX;
     snap.jitterY = meta.jitterY;
     snap.tanHalfFov = meta.tanHalfFov;
@@ -238,10 +278,24 @@ void HandleEvaluateUpscaler(const DlssEvalParams* params)
     snap.motionScaleX = 0.5f * static_cast<float>(snap.renderWidth);
     snap.motionScaleY = -0.5f * static_cast<float>(snap.renderHeight);
 
-    if (!bridge::fsr2::Dispatch(device.Get(), params->cmdList, snap))
+    if (bridge::fsr2::Dispatch(device.Get(), params->cmdList, snap))
     {
-        g_optiScalerFailed.store(true, std::memory_order_release);
-        bridge::mip_bias::Reset();
+        g_optiScalerEverSucceeded.store(true, std::memory_order_release);
+    }
+    else
+    {
+        BRIDGE_LOG_WARN("%s Dispatch failed (cmdType=%d, render=%ux%u, display=%ux%u, Color=%llux%u, Depth=%llux%u, "
+                        "Vel=%llux%u, Output=%llux%u)",
+                        GameTag(), static_cast<int>(params->cmdList->GetType()), rw, rh, dw, dh,
+                        static_cast<unsigned long long>(colorDesc.Width), colorDesc.Height,
+                        static_cast<unsigned long long>(depthDesc.Width), depthDesc.Height,
+                        static_cast<unsigned long long>(velDesc.Width), velDesc.Height,
+                        static_cast<unsigned long long>(outputDesc.Width), outputDesc.Height);
+        if (!g_optiScalerEverSucceeded.load(std::memory_order_acquire))
+        {
+            g_optiScalerFailed.store(true, std::memory_order_release);
+            bridge::mip_bias::Reset();
+        }
     }
     // Our MV compute pass + OptiScaler/DLSS overwrite the D3D12 ComputeRootSignature and
     // PipelineState on params->cmdList, while opcode 0x1d only restores DescriptorHeaps.
@@ -478,7 +532,10 @@ void __fastcall Hook_ExecuteDlssPass(uintptr_t renderOutput, uintptr_t renderCtx
         QueueBridgeUpscale(renderOutput, renderCtx, beforePost, beforePost ? 1u : 0u, 0u);
         return;
     }
-    g_originalExecuteDlssPass(renderOutput, renderCtx);
+    // Never fall through to RE Engine's dormant native DLSS path (it crashes without
+    // a native NGX handle); cleanly disable the DLSS flag so native FSR 1.0 resumes.
+    if (g_originalSetDlssMode != nullptr && renderOutput != 0)
+        g_originalSetDlssMode(renderOutput, 0, 0);
 }
 
 uint8_t __fastcall Hook_UpscalePass(uintptr_t param1, uintptr_t renderCtx, uint8_t earlyFlag, uint32_t pingPongIdx)
@@ -581,6 +638,10 @@ bool InstallEngineHooks(const GameProfile& profile)
 
     g_activeProfile = &profile;
 
+    // Hook D3D12CreateDevice immediately BEFORE the AOB scans below so fast startups
+    // (like RE7) never call D3D12CreateDevice before our MipLODBias + EnsureLoaded hook is up.
+    bridge::mip_bias::InstallD3D12DeviceHook();
+
     // 1. Upscaling pass (FSR 1.0 / Deinterlace / DLSS post-tonemap copy)
     constexpr std::array<int, 32> kUpscaleAob {
         0x40, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x68, 0xFF,
@@ -655,7 +716,7 @@ bool InstallEngineHooks(const GameProfile& profile)
     void* bindComputeTarget =
         ScanExecSectionUnique(kBindComputeAob.data(), kBindComputeAob.size(), "BindComputePipeline");
 
-    // 8. via::render::FFX::getFSRScreenRatio (69 bytes, shared by RE2/RE3/RE7)
+    // 9. via::render::FFX::getFSRScreenRatio (69 bytes, shared by RE2/RE3/RE7)
     constexpr std::array<int, 69> kFsrScreenRatioAob {
         0x85, 0xC9, 0x74, 0x38, 0x83, 0xE9, 0x01, 0x74, 0x2A, 0x83, 0xE9, 0x01, 0x74, 0x1C, 0x83, 0xE9,
         0x01, 0x74, 0x0E, 0x83, 0xF9, 0x01, 0x75, 0x24, 0xF3, 0x0F, 0x10, 0x05, -1,   -1,   -1,   -1,
@@ -665,6 +726,16 @@ bool InstallEngineHooks(const GameProfile& profile)
     };
     void* fsrRatioTarget =
         ScanExecSectionUnique(kFsrScreenRatioAob.data(), kFsrScreenRatioAob.size(), "GetFsrScreenRatio");
+
+    // 10. EnsureDirectCmdList (barrier pre-pass command-list allocator, shared by RE2/RE3/RE7)
+    constexpr std::array<int, 63> kEnsureDirectCmdListAob {
+        0x40, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x8B, 0xF9, 0x48, 0x8B, 0x09, 0x48, 0x83, 0x79, 0x20,
+        0x00, 0x0F, 0x85, 0xCD, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x4F, 0x08, 0x48, 0x89, 0x5C, 0x24, 0x50,
+        0x48, 0x89, 0x74, 0x24, 0x58, 0xE8, -1,   -1,   -1,   -1,   0x48, 0x8B, 0x17, 0x33, 0xDB, 0x48,
+        0x89, 0x5C, 0x24, 0x28, 0xC7, 0x44, 0x24, 0x20, 0x02, 0x00, 0x00, 0x00, 0x89, 0x42, 0x1C,
+    };
+    void* ensureDirectCmdListTarget = ScanExecSectionUnique(
+        kEnsureDirectCmdListAob.data(), kEnsureDirectCmdListAob.size(), "EnsureDirectCmdList");
 
     if (upscaleTarget == nullptr || queueDlssTarget == nullptr)
     {
@@ -686,6 +757,7 @@ bool InstallEngineHooks(const GameProfile& profile)
     g_originalExecuteDlssPass = reinterpret_cast<ExecuteDlssPassFn>(execDlssPassTarget);
     g_originalBindComputePipeline = reinterpret_cast<BindComputePipelineFn>(bindComputeTarget);
     g_originalGetFsrScreenRatio = reinterpret_cast<GetFsrScreenRatioFn>(fsrRatioTarget);
+    g_originalEnsureDirectCmdList = reinterpret_cast<EnsureDirectCmdListFn>(ensureDirectCmdListTarget);
 
     DetourTransactionBegin();
     DetourUpdateThread(GetCurrentThread());
@@ -705,6 +777,8 @@ bool InstallEngineHooks(const GameProfile& profile)
         DetourAttach(reinterpret_cast<PVOID*>(&g_originalBindComputePipeline), Hook_BindComputePipeline);
     if (g_originalGetFsrScreenRatio != nullptr)
         DetourAttach(reinterpret_cast<PVOID*>(&g_originalGetFsrScreenRatio), Hook_GetFsrScreenRatio);
+    if (g_originalEnsureDirectCmdList != nullptr)
+        DetourAttach(reinterpret_cast<PVOID*>(&g_originalEnsureDirectCmdList), Hook_EnsureDirectCmdList);
     if (const auto err = DetourTransactionCommit(); err != NO_ERROR)
     {
         g_originalUpscalePass = nullptr;
@@ -715,6 +789,7 @@ bool InstallEngineHooks(const GameProfile& profile)
         g_originalExecuteDlssPass = nullptr;
         g_originalBindComputePipeline = nullptr;
         g_originalGetFsrScreenRatio = nullptr;
+        g_originalEnsureDirectCmdList = nullptr;
         BRIDGE_LOG_ERROR("DetourTransactionCommit failed for %s hooks: %ld", GameTag(), err);
         return false;
     }
@@ -727,13 +802,11 @@ bool InstallEngineHooks(const GameProfile& profile)
     PatchVendorVtableSlot(imageBase, imageSize, profile.amdVtableRva, "AMD");
     PatchVendorVtableSlot(imageBase, imageSize, profile.intelVtableRva, "Intel");
 
-    bridge::mip_bias::InstallD3D12DeviceHook();
-
     g_hooksActive.store(true, std::memory_order_release);
     BRIDGE_LOG_INFO("Installed %s hooks: UpscalePass=%p, QueueDlssCmd=%p, NvVendorDispatch=%p, TaaPass=%p, "
-                    "JitterScale=%p, SetDlssMode=%p, ExecDlssPass=%p, BindCompute=%p",
+                    "JitterScale=%p, SetDlssMode=%p, ExecDlssPass=%p, BindCompute=%p, EnsureDirectCmdList=%p",
                     GameTag(), upscaleTarget, queueDlssTarget, nvVendorTarget, taaPassTarget, jitterScaleTarget,
-                    setDlssModeTarget, execDlssPassTarget, bindComputeTarget);
+                    setDlssModeTarget, execDlssPassTarget, bindComputeTarget, ensureDirectCmdListTarget);
     return true;
 }
 
