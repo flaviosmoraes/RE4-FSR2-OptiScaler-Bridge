@@ -1,4 +1,5 @@
 #include "ffx_fsr2_abi.h"
+#include "fsr2_client.h"
 #include "mip_bias.h"
 #include "reframework_abi.h"
 
@@ -128,12 +129,38 @@ void TestMipBiasMathAndFilter()
 
     std::printf("[PASS] Automatic MipLODBias formula and scene-sampler filter verified\n");
 }
+
+void TestQualityOverrideRatioMath()
+{
+    using bridge::fsr2::RatioToEngineScale;
+
+    CHECK(std::fabs(RatioToEngineScale(1.5f, 0.5f) - (1.0f / 1.5f)) < 0.0001f, "Quality 1.5x scale mismatch");
+    CHECK(std::fabs(RatioToEngineScale(1.7f, 0.5f) - (1.0f / 1.7f)) < 0.0001f, "Balanced 1.7x scale mismatch");
+    CHECK(std::fabs(RatioToEngineScale(2.0f, 0.5f) - 0.5f) < 0.0001f, "Performance 2.0x scale mismatch");
+    CHECK(std::fabs(RatioToEngineScale(3.0f, 0.5f) - (1.0f / 3.0f)) < 0.0001f, "UltraPerf 3.0x scale mismatch");
+    CHECK(std::fabs(RatioToEngineScale(1.25f, 0.5f) - 0.8f) < 0.0001f, "Custom 1.25x scale mismatch");
+    // DLAA (1.0x) maps to 1.0f + 1 ULP so `scale != 1.0f` passes in RE8/DMC5 while
+    // producing exact native integer dimensions (1920x1080, 2560x1440, 3840x2160).
+    const float dlaa = RatioToEngineScale(1.0f, 0.5f);
+    CHECK(dlaa != 1.0f && std::fabs(dlaa - 1.0f) < 1e-6f, "DLAA 1.0x must be 1.0f + 1 ULP");
+    CHECK(static_cast<uint32_t>(1920.0f * dlaa) == 1920u && static_cast<uint32_t>(1080.0f * dlaa) == 1080u,
+          "DLAA 1.0x must produce exact 1920x1080");
+    CHECK(static_cast<uint32_t>(3840.0f * dlaa) == 3840u && static_cast<uint32_t>(2160.0f * dlaa) == 2160u,
+          "DLAA 1.0x must produce exact 3840x2160");
+    // Invalid / out-of-range ratios must safely fall back.
+    CHECK(RatioToEngineScale(0.0f, 0.6667f) == 0.6667f, "Zero ratio must fall back");
+    CHECK(RatioToEngineScale(-1.0f, 0.6667f) == 0.6667f, "Negative ratio must fall back");
+    CHECK(RatioToEngineScale(10.0f, 0.6667f) == 0.6667f, "Huge ratio must fall back");
+
+    std::printf("[PASS] OptiScaler Quality Override ratio conversion verified\n");
+}
 } // namespace
 
 int main(int argc, char** argv)
 {
     TestFfxAbiLayout();
     TestMipBiasMathAndFilter();
+    TestQualityOverrideRatioMath();
     if (argc > 1)
         TestShimDllExports(argv[1]);
     std::printf("ALL BRIDGE TESTS PASSED!\n");

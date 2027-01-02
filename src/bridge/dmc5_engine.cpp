@@ -416,34 +416,73 @@ float LoadCustomImageQualityScale()
     return 0.0f;
 }
 
+std::atomic<uint32_t> g_activeQualityPreset { 0 };
+std::atomic<float> g_activeDefaultScale { 0.0f };
+std::atomic<float> g_appliedImageQualityRate { 0.0f };
+
+bridge::fsr2::QualityPreset Dmc5RateToPreset(float rate, float& outDefaultScale)
+{
+    if (std::fabs(rate - 0.50f) < 0.01f)
+    {
+        outDefaultScale = 1.0f / 3.0f;
+        return bridge::fsr2::QualityPreset::UltraPerformance;
+    }
+    if (std::fabs(rate - 0.60f) < 0.01f)
+    {
+        outDefaultScale = 0.50f;
+        return bridge::fsr2::QualityPreset::Performance;
+    }
+    if (std::fabs(rate - 0.70f) < 0.01f)
+    {
+        outDefaultScale = 1.0f / 1.7f;
+        return bridge::fsr2::QualityPreset::Balanced;
+    }
+    if (std::fabs(rate - 0.80f) < 0.01f)
+    {
+        outDefaultScale = 1.0f / 1.5f;
+        return bridge::fsr2::QualityPreset::Quality;
+    }
+    if (std::fabs(rate - 0.90f) < 0.01f)
+    {
+        outDefaultScale = 1.0f / 1.3f;
+        return bridge::fsr2::QualityPreset::UltraQuality;
+    }
+    outDefaultScale = rate;
+    return bridge::fsr2::QualityPreset::Off;
+}
+
 float MapDmc5ImageQualityRate(float rate)
 {
     if (!(rate > 0.1f && rate < 0.999f))
+    {
+        g_activeQualityPreset.store(0, std::memory_order_release);
+        g_activeDefaultScale.store(rate, std::memory_order_relaxed);
         return rate;
+    }
     if (g_customImageQualityScale >= 0.33f && g_customImageQualityScale <= 0.99f)
+    {
+        g_activeQualityPreset.store(0, std::memory_order_release);
         return g_customImageQualityScale;
+    }
     // Map DMC5's 5 discrete 10% menu slots (<100%) to the 5 standard DLSS/FSR2 quality presets:
     //   50% -> 33.3% (Ultra Performance, 1/3.0)
     //   60% -> 50.0% (Performance,       1/2.0)
     //   70% -> 58.8% (Balanced,          1/1.7)
     //   80% -> 66.7% (Quality,           1/1.5 -> exact 1280x720 at 1080p)
     //   90% -> 76.9% (Ultra Quality,     1/1.3)
-    if (std::fabs(rate - 0.50f) < 0.01f)
-        return 1.0f / 3.0f;
-    if (std::fabs(rate - 0.60f) < 0.01f)
-        return 0.50f;
-    if (std::fabs(rate - 0.70f) < 0.01f)
-        return 1.0f / 1.7f;
-    if (std::fabs(rate - 0.80f) < 0.01f)
-        return 1.0f / 1.5f;
-    if (std::fabs(rate - 0.90f) < 0.01f)
-        return 1.0f / 1.3f;
+    float defaultScale = rate;
+    const auto preset = Dmc5RateToPreset(rate, defaultScale);
+    g_activeDefaultScale.store(defaultScale, std::memory_order_relaxed);
+    g_activeQualityPreset.store(static_cast<uint32_t>(preset), std::memory_order_release);
+    if (preset != bridge::fsr2::QualityPreset::Off)
+        return bridge::fsr2::QueryQualityScale(preset, defaultScale);
     return rate;
 }
 
 void __fastcall Hook_SetImageQualityRate(uintptr_t renderOutput, float rate)
 {
     const float mapped = MapDmc5ImageQualityRate(rate);
+    g_appliedImageQualityRate.store(mapped, std::memory_order_relaxed);
     if (std::fabs(mapped - rate) > 0.0001f)
     {
         static float lastLoggedIn = -1.0f;
@@ -761,9 +800,12 @@ bool TryCaptureFrameSafe(uintptr_t renderOutput, uint32_t pingPongIdx, Dmc5Frame
         if (renderOutput == 0)
             return false;
 
-        // Only upscale when ImageQuality < 1.0 (e.g. 50%..90%) and not Interlaced
+        // Upscale when ImageQuality < 1.0 (50%..90%), OR when an upscaler preset is active
+        // and OptiScaler overrides it to 1.0x (true native-resolution DLAA).
         const float imgQuality = *reinterpret_cast<const float*>(renderOutput + 0x12bc);
-        if (!(imgQuality > 0.1f && imgQuality < 0.999f))
+        const bool presetActive = g_activeQualityPreset.load(std::memory_order_acquire) != 0;
+        const float maxScale = presetActive ? 1.001f : 0.999f;
+        if (!(imgQuality > 0.1f && imgQuality < maxScale))
             return false;
 
         const float rw = *reinterpret_cast<const float*>(renderOutput + 0x12e0) -
@@ -774,7 +816,9 @@ bool TryCaptureFrameSafe(uintptr_t renderOutput, uint32_t pingPongIdx, Dmc5Frame
                          *reinterpret_cast<const float*>(renderOutput + 0x12e8);
         const float dh = *reinterpret_cast<const float*>(renderOutput + 0x12f4) -
                          *reinterpret_cast<const float*>(renderOutput + 0x12ec);
-        if (!(rw > 0.0f && rh > 0.0f && dw > rw && dh > rh))
+        const bool validDims = presetActive ? (rw > 0.0f && rh > 0.0f && dw >= rw && dh >= rh)
+                                            : (rw > 0.0f && rh > 0.0f && dw > rw && dh > rh);
+        if (!validDims)
             return false;
 
         void* colorSrv = *reinterpret_cast<void* const*>(renderOutput + 0x1a8 + static_cast<uintptr_t>(pingPongIdx & 1u) * 8);
@@ -859,6 +903,23 @@ bool TryCaptureFrameSafe(uintptr_t renderOutput, uint32_t pingPongIdx, Dmc5Frame
 
 void __fastcall Hook_UpscalePass(uintptr_t renderOutput, uintptr_t renderCtx, uint8_t earlyFlag, uint32_t pingPongIdx)
 {
+    // Live-apply OptiScaler QualityOverrides / UpscaleRatio overrides when user changes them in-game or in INI.
+    const uint32_t activePresetRaw = g_activeQualityPreset.load(std::memory_order_acquire);
+    if (activePresetRaw != 0 && g_origSetImageQualityRate != nullptr && renderOutput != 0)
+    {
+        const float defaultScale = g_activeDefaultScale.load(std::memory_order_relaxed);
+        const float desiredScale =
+            bridge::fsr2::QueryQualityScale(static_cast<bridge::fsr2::QualityPreset>(activePresetRaw), defaultScale);
+        const float appliedScale = g_appliedImageQualityRate.load(std::memory_order_relaxed);
+        if (std::fabs(desiredScale - appliedScale) > 0.0005f)
+        {
+            g_appliedImageQualityRate.store(desiredScale, std::memory_order_relaxed);
+            g_origSetImageQualityRate(renderOutput, desiredScale);
+            BRIDGE_LOG_INFO("Applied OptiScaler quality override in DMC5: %.2f%% -> %.2f%%", appliedScale * 100.0f,
+                            desiredScale * 100.0f);
+        }
+    }
+
     if (!g_optiScalerFailed.load(std::memory_order_acquire))
     {
         Dmc5FrameEntry entry {};
@@ -1601,7 +1662,10 @@ HRESULT WINAPI hkD3D12CreateDevice(IUnknown* adapter, D3D_FEATURE_LEVEL minLevel
         else
             static_cast<IUnknown*>(*ppDevice)->QueryInterface(IID_PPV_ARGS(&dev));
         if (dev)
+        {
             EnsureDeviceHooked(dev.Get());
+            bridge::fsr2::EnsureLoaded();
+        }
     }
     return hr;
 }

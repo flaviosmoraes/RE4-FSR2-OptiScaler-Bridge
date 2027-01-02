@@ -1,6 +1,7 @@
 #include "re4_engine.h"
 
 #include "d3d12_bridge.h"
+#include "fsr2_client.h"
 #include "log.h"
 
 #include <detours.h>
@@ -58,9 +59,20 @@ namespace
 {
 using ExecuteFsr2PassFn = uint64_t(__fastcall*)(uintptr_t passObj, uintptr_t frameCtx, uintptr_t renderContext,
                                                 uint32_t* pingPongIdx);
+using GetFsr2ScreenRatioFn = float(__fastcall*)(uint32_t quality);
 
 ExecuteFsr2PassFn g_originalExecuteFsr2 = nullptr;
+GetFsr2ScreenRatioFn g_originalGetFsr2ScreenRatio = nullptr;
 std::atomic<bool> g_engineHookActive { false };
+
+float __fastcall Hook_GetFsr2ScreenRatio(uint32_t quality)
+{
+    // Leaf-function-safe lookup: FUN_1447ee110 is a leaf function in re4.exe whose
+    // LTCG callers keep live pointers in R8..R11 across the call, so we must NOT
+    // call external functions here. The cache is refreshed once per frame in
+    // ExecuteFsr2PassHook and once on D3D12CreateDevice.
+    return bridge::fsr2::GetCachedQualityScale(quality);
+}
 
 struct RawNativeFrame
 {
@@ -196,6 +208,7 @@ bool ReadNativeFrameSafe(uintptr_t passObj, uintptr_t frameCtx, uint32_t pingPon
 uint64_t __fastcall ExecuteFsr2PassHook(uintptr_t passObj, uintptr_t frameCtx, uintptr_t renderContext,
                                         uint32_t* pingPongIdx)
 {
+    bridge::fsr2::RefreshQualityScaleCache();
     const uint32_t savedIdx = (pingPongIdx != nullptr) ? *pingPongIdx : 0u;
     const uint64_t result = g_originalExecuteFsr2(passObj, frameCtx, renderContext, pingPongIdx);
     if (result != 0)
@@ -255,7 +268,7 @@ uint64_t __fastcall ExecuteFsr2PassHook(uintptr_t passObj, uintptr_t frameCtx, u
     return result;
 }
 
-void* FindExecuteFsr2PassInProcess()
+void* FindUniquePatternInProcess(const int* pattern, size_t patternLen, const char* name)
 {
     const auto* base = reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr));
     if (base == nullptr)
@@ -268,13 +281,6 @@ void* FindExecuteFsr2PassInProcess()
     if (nt->Signature != IMAGE_NT_SIGNATURE)
         return nullptr;
 
-    // FUN_1447eec50 prologue (re4.exe Steam build 22377325), RIP-relative offsets masked.
-    constexpr std::array<int, 47> pattern {
-        0x40, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0xE8, 0x48, 0x81, 0xEC,
-        0x18, 0x01, 0x00, 0x00, 0x48, 0x8B, 0x05, -1,   -1,   -1,   -1,   0x48, 0x33, 0xC4, 0x48, 0x89,
-        0x45, 0xD0, 0x4C, 0x8B, 0xEA, 0x4C, 0x89, 0x4C, 0x24, 0x48, 0x48, 0x8B, 0x15, -1,   -1,
-    };
-
     const auto* sections = IMAGE_FIRST_SECTION(nt);
     const uint8_t* found = nullptr;
     for (WORD s = 0; s < nt->FileHeader.NumberOfSections; ++s)
@@ -285,23 +291,50 @@ void* FindExecuteFsr2PassInProcess()
         const size_t size = sections[s].Misc.VirtualSize;
 
         bool multi = false;
-        const uint8_t* hit = ScanUniqueAob(start, size, pattern.data(), pattern.size(), &multi);
+        const uint8_t* hit = ScanUniqueAob(start, size, pattern, patternLen, &multi);
         if (multi)
         {
-            BRIDGE_LOG_WARN("Multiple AOB matches for ExecuteFsr2Pass in section %u", s);
+            BRIDGE_LOG_WARN("Multiple AOB matches for %s in section %u", name, s);
             return nullptr;
         }
         if (hit != nullptr)
         {
             if (found != nullptr)
             {
-                BRIDGE_LOG_WARN("ExecuteFsr2Pass AOB matched across multiple sections");
+                BRIDGE_LOG_WARN("%s AOB matched across multiple sections", name);
                 return nullptr;
             }
             found = hit;
         }
     }
     return const_cast<uint8_t*>(found);
+}
+
+void* FindExecuteFsr2PassInProcess()
+{
+    // FUN_1447eec50 prologue (re4.exe Steam build 22377325), RIP-relative offsets masked.
+    constexpr std::array<int, 47> pattern {
+        0x40, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0xE8, 0x48, 0x81, 0xEC,
+        0x18, 0x01, 0x00, 0x00, 0x48, 0x8B, 0x05, -1,   -1,   -1,   -1,   0x48, 0x33, 0xC4, 0x48, 0x89,
+        0x45, 0xD0, 0x4C, 0x8B, 0xEA, 0x4C, 0x89, 0x4C, 0x24, 0x48, 0x48, 0x8B, 0x15, -1,   -1,
+    };
+    return FindUniquePatternInProcess(pattern.data(), pattern.size(), "ExecuteFsr2Pass");
+}
+
+void* FindGetFsr2ScreenRatioInProcess()
+{
+    // FUN_1447ee110 (FSR2 quality -> render scale switch, 80 bytes), RIP-relative offsets masked.
+    constexpr std::array<int, 80> pattern {
+        0x83, 0xF9, 0x05, 0x77, 0x42, 0x8B, 0xC1, 0x48, 0x8D, 0x15, -1,   -1,   -1,   -1,
+        0x8B, 0x8C, 0x82, -1,   -1,   -1,   -1,   0x48, 0x03, 0xCA, 0xFF, 0xE1,
+        0xF3, 0x0F, 0x10, 0x05, -1,   -1,   -1,   -1,   0xC3,
+        0xF3, 0x0F, 0x10, 0x05, -1,   -1,   -1,   -1,   0xC3,
+        0xF3, 0x0F, 0x10, 0x05, -1,   -1,   -1,   -1,   0xC3,
+        0xF3, 0x0F, 0x10, 0x05, -1,   -1,   -1,   -1,   0xC3,
+        0xF3, 0x0F, 0x10, 0x05, -1,   -1,   -1,   -1,   0xC3,
+        0xF3, 0x0F, 0x10, 0x05, -1,   -1,   -1,   -1,   0xC3,
+    };
+    return FindUniquePatternInProcess(pattern.data(), pattern.size(), "GetFsr2ScreenRatio");
 }
 } // namespace
 
@@ -317,23 +350,29 @@ bool InstallEngineHook()
         return false;
     }
 
+    void* ratioTarget = FindGetFsr2ScreenRatioInProcess();
+
     LARGE_INTEGER freq {};
     if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0)
         g_secondsPerTick = 1.0 / static_cast<double>(freq.QuadPart);
 
     g_originalExecuteFsr2 = reinterpret_cast<ExecuteFsr2PassFn>(target);
+    g_originalGetFsr2ScreenRatio = reinterpret_cast<GetFsr2ScreenRatioFn>(ratioTarget);
     DetourTransactionBegin();
     DetourUpdateThread(GetCurrentThread());
     DetourAttach(reinterpret_cast<PVOID*>(&g_originalExecuteFsr2), ExecuteFsr2PassHook);
+    if (g_originalGetFsr2ScreenRatio != nullptr)
+        DetourAttach(reinterpret_cast<PVOID*>(&g_originalGetFsr2ScreenRatio), Hook_GetFsr2ScreenRatio);
     if (const auto err = DetourTransactionCommit(); err != NO_ERROR)
     {
         g_originalExecuteFsr2 = nullptr;
+        g_originalGetFsr2ScreenRatio = nullptr;
         BRIDGE_LOG_ERROR("DetourAttach failed for ExecuteFsr2Pass: %ld", err);
         return false;
     }
 
     g_engineHookActive.store(true, std::memory_order_release);
-    BRIDGE_LOG_INFO("Hooked RE4 ExecuteFsr2Pass at %p", target);
+    BRIDGE_LOG_INFO("Hooked RE4 ExecuteFsr2Pass at %p, GetFsr2ScreenRatio at %p", target, ratioTarget);
     return true;
 }
 

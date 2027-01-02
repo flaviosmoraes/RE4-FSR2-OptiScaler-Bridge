@@ -974,7 +974,10 @@ HRESULT WINAPI hkD3D12CreateDevice(IUnknown* adapter, D3D_FEATURE_LEVEL minLevel
             static_cast<IUnknown*>(*outDevice)->QueryInterface(IID_PPV_ARGS(&device));
 
         if (device)
+        {
             EnsureDeviceHooked(device.Get());
+            bridge::fsr2::EnsureLoaded();
+        }
     }
     return hr;
 }

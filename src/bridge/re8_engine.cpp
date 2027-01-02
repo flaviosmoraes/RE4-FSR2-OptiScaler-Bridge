@@ -128,6 +128,8 @@ CmdListState* GetCmdStateFast(ID3D12GraphicsCommandList* list)
 }
 
 // Engine hook typedefs
+using UpscalePassFn = void(__fastcall*)(uintptr_t renderOutput, uintptr_t renderCtx, uint8_t earlyFlag,
+                                        uint32_t pingPongIdx);
 using ExecuteFsr1EasuFn = void(__fastcall*)(uintptr_t renderOutput, uintptr_t renderCtx, void* inputSrv,
                                             void* outputUav, uint8_t isHdr10);
 using ExecuteFsr1RcasFn = void(__fastcall*)(uintptr_t renderOutput, uintptr_t renderCtx, void* inputSrv,
@@ -135,11 +137,28 @@ using ExecuteFsr1RcasFn = void(__fastcall*)(uintptr_t renderOutput, uintptr_t re
 using TaaPassFn = uint32_t*(__fastcall*)(uintptr_t toneMapImpl, uint32_t* outFence, uintptr_t renderCtx,
                                          uint32_t* pingPongIdx);
 using GetJitterScaleFn = float(__fastcall*)(uintptr_t toneMapComponent);
+using GetFsrScreenRatioFn = float(__fastcall*)(uint32_t quality);
 
+UpscalePassFn g_origUpscalePass = nullptr;
 ExecuteFsr1EasuFn g_origEasu = nullptr;
 ExecuteFsr1RcasFn g_origRcas = nullptr;
 TaaPassFn g_origTaaPass = nullptr;
 GetJitterScaleFn g_origGetJitterScale = nullptr;
+GetFsrScreenRatioFn g_origGetFsrScreenRatio = nullptr;
+
+float __fastcall Hook_GetFsrScreenRatio(uint32_t quality)
+{
+    // Leaf-function-safe lookup (preserves R8..R11 across LTCG callers).
+    if (quality >= 1 && quality <= 4)
+        return bridge::fsr2::GetCachedQualityScale(quality);
+    return 1.0f;
+}
+
+void __fastcall Hook_UpscalePass(uintptr_t renderOutput, uintptr_t renderCtx, uint8_t earlyFlag, uint32_t pingPongIdx)
+{
+    bridge::fsr2::RefreshQualityScaleCache();
+    g_origUpscalePass(renderOutput, renderCtx, earlyFlag, pingPongIdx);
+}
 
 // D3D12 hook typedefs
 using D3D12CreateDeviceFn = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
@@ -366,6 +385,7 @@ bool TryCaptureFrameSafe(uintptr_t renderOutput, void* colorSrv, void* outputUav
 
 void Hook_ExecuteFsr1Easu(uintptr_t renderOutput, uintptr_t renderCtx, void* inputSrv, void* outputUav, uint8_t isHdr10)
 {
+    bridge::fsr2::RefreshQualityScaleCache();
     g_pendingEasu = { renderOutput, inputSrv, outputUav, true };
     g_origEasu(renderOutput, renderCtx, inputSrv, outputUav, isHdr10);
 }
@@ -692,7 +712,10 @@ HRESULT WINAPI hkD3D12CreateDevice(IUnknown* adapter, D3D_FEATURE_LEVEL minLevel
         else
             static_cast<IUnknown*>(*ppDevice)->QueryInterface(IID_PPV_ARGS(&dev));
         if (dev)
+        {
             EnsureDeviceHooked(dev.Get());
+            bridge::fsr2::EnsureLoaded();
+        }
     }
     return hr;
 }
@@ -735,14 +758,33 @@ bool InstallEngineHooks()
         return false;
     }
 
+    constexpr std::array<int, 48> kUpscalePassAob {
+        0x40, 0x55, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0x88,
+        0x48, 0x81, 0xEC, 0x78, 0x01, 0x00, 0x00, 0x0F, 0x29, 0xBC, 0x24, 0x50, 0x01, 0x00, 0x00, 0x48,
+        0x8B, 0x05, -1,   -1,   -1,   -1,   0x48, 0x33, 0xC4, 0x48, 0x89, 0x45, 0x40, 0x45, 0x33, 0xF6,
+    };
+    void* upscaleTarget = ScanExecSectionUnique(kUpscalePassAob.data(), kUpscalePassAob.size(), "ExecuteUpscalePass");
+
+    constexpr std::array<int, 69> kFsrScreenRatioAob {
+        0x85, 0xC9, 0x74, 0x38, 0x83, 0xE9, 0x01, 0x74, 0x2A, 0x83, 0xE9, 0x01, 0x74, 0x1C, 0x83, 0xE9,
+        0x01, 0x74, 0x0E, 0x83, 0xF9, 0x01, 0x75, 0x24, 0xF3, 0x0F, 0x10, 0x05, -1,   -1,   -1,   -1,
+        0xC3, 0xF3, 0x0F, 0x10, 0x05, -1,   -1,   -1,   -1,   0xC3, 0xF3, 0x0F, 0x10, 0x05, -1,   -1,
+        -1,   -1,   0xC3, 0xF3, 0x0F, 0x10, 0x05, -1,   -1,   -1,   -1,   0xC3, 0xF3, 0x0F, 0x10, 0x05,
+        -1,   -1,   -1,   -1,   0xC3,
+    };
+    void* fsrRatioTarget =
+        ScanExecSectionUnique(kFsrScreenRatioAob.data(), kFsrScreenRatioAob.size(), "GetFsrScreenRatio");
+
     LARGE_INTEGER freq {};
     if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0)
         g_secondsPerTick = 1.0 / static_cast<double>(freq.QuadPart);
 
+    g_origUpscalePass = reinterpret_cast<UpscalePassFn>(upscaleTarget);
     g_origEasu = reinterpret_cast<ExecuteFsr1EasuFn>(easuTarget);
     g_origRcas = reinterpret_cast<ExecuteFsr1RcasFn>(rcasTarget);
     g_origTaaPass = reinterpret_cast<TaaPassFn>(taaTarget);
     g_origGetJitterScale = reinterpret_cast<GetJitterScaleFn>(jitterTarget);
+    g_origGetFsrScreenRatio = reinterpret_cast<GetFsrScreenRatioFn>(fsrRatioTarget);
 
     HMODULE d3d12Mod = GetModuleHandleW(L"d3d12.dll");
     if (d3d12Mod == nullptr)
@@ -752,12 +794,16 @@ bool InstallEngineHooks()
 
     DetourTransactionBegin();
     DetourUpdateThread(GetCurrentThread());
+    if (g_origUpscalePass != nullptr)
+        DetourAttach(reinterpret_cast<PVOID*>(&g_origUpscalePass), Hook_UpscalePass);
     DetourAttach(reinterpret_cast<PVOID*>(&g_origEasu), Hook_ExecuteFsr1Easu);
     DetourAttach(reinterpret_cast<PVOID*>(&g_origRcas), Hook_ExecuteFsr1Rcas);
     if (g_origTaaPass != nullptr)
         DetourAttach(reinterpret_cast<PVOID*>(&g_origTaaPass), Hook_TaaPass);
     if (g_origGetJitterScale != nullptr)
         DetourAttach(reinterpret_cast<PVOID*>(&g_origGetJitterScale), Hook_GetJitterScale);
+    if (g_origGetFsrScreenRatio != nullptr)
+        DetourAttach(reinterpret_cast<PVOID*>(&g_origGetFsrScreenRatio), Hook_GetFsrScreenRatio);
     if (o_D3D12CreateDevice != nullptr)
         DetourAttach(reinterpret_cast<PVOID*>(&o_D3D12CreateDevice), hkD3D12CreateDevice);
     if (const auto err = DetourTransactionCommit(); err != NO_ERROR)
@@ -767,8 +813,9 @@ bool InstallEngineHooks()
     }
 
     g_hooksActive.store(true, std::memory_order_release);
-    BRIDGE_LOG_INFO("Installed RE8 hooks: EASU=%p, RCAS=%p, TaaPass=%p, JitterScale=%p, D3D12CreateDevice=%p",
-                    easuTarget, rcasTarget, taaTarget, jitterTarget, reinterpret_cast<void*>(o_D3D12CreateDevice));
+    BRIDGE_LOG_INFO("Installed RE8 hooks: UpscalePass=%p, EASU=%p, RCAS=%p, TaaPass=%p, JitterScale=%p, FsrRatio=%p, D3D12CreateDevice=%p",
+                    upscaleTarget, easuTarget, rcasTarget, taaTarget, jitterTarget, fsrRatioTarget,
+                    reinterpret_cast<void*>(o_D3D12CreateDevice));
     return true;
 }
 

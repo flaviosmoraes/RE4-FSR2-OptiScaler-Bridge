@@ -5,6 +5,7 @@ Bring **native DLSS, XeSS, FSR 3/4, and Frame Generation** to **Resident Evil 2 
 ## Highlights
 - **Crisp, untouched HUD/UI:** Upscales *before* ToneMapping and HUD rendering, so menus, subtitles, and post-processing effects render at native display resolution.
 - **Automatic texture Mipmap LOD Bias:** Automatically applies the exact $\log_2(\text{renderWidth}/\text{displayWidth})$ mipmap LOD bias to 3D scene texture samplers in RE2, RE3, RE7, RE8, and DMC5 (RE4 already calculates it natively for FSR 2), keeping textures sharp at any resolution without manual `MipmapBiasOverride` tuning in OptiScaler.
+- **Full OptiScaler Quality Overrides & true DLAA (1.0x):** Supports OptiScaler's `[QualityOverrides]` and `[UpscaleRatio]` settings (both from `OptiScaler.ini` and live from the in-game menu) across all 6 games — including true native-resolution **1.0x DLAA** (e.g. `1920×1080 -> 1920×1080`).
 - **Near-native performance:** Hooks directly into RE Engine's render pipeline with virtually zero CPU overhead compared to the unmodded game.
 - **Works with official OptiScaler:** No custom OptiScaler fork required — drop in official `v0.9.5-final` or `v10 Nightly` (including FSR, XeSS, and DLSS Frame Generation).
 - **Flexible installation:** Works **standalone** (no REFramework needed), as a **REFramework plugin**, or **standalone side-by-side with REFramework**.

@@ -1,5 +1,6 @@
 #include "mip_bias.h"
 
+#include "fsr2_client.h"
 #include "log.h"
 
 #include <detours.h>
@@ -163,7 +164,10 @@ HRESULT WINAPI hkD3D12CreateDevice(IUnknown* adapter, D3D_FEATURE_LEVEL minLevel
         else
             static_cast<IUnknown*>(*ppDevice)->QueryInterface(IID_PPV_ARGS(&dev));
         if (dev)
+        {
             HookDevice(dev.Get());
+            bridge::fsr2::EnsureLoaded();
+        }
     }
     return hr;
 }
